@@ -35,10 +35,9 @@ Set via `setq' or the KIMI_API_KEY environment variable."
   :group 'kimi-translate)
 
 (defcustom kimi-translate-target-lang "chinese"
-  "Default target language for translation."
+  "翻译的默认目标语言。"
   :type 'string
   :group 'kimi-translate)
-
 (defcustom kimi-translate-api-endpoint
   "https://api.moonshot.cn/v1/chat/completions"
   "API endpoint for translation.
@@ -189,6 +188,19 @@ STATUS is the status plist from `url-retrieve'."
     (goto-char (point-max))
     (insert "\n\n--- Translation ---\n" result)))
 
+(defun kimi-translate--show-result-in-origin-buffer (origin-buffer result start end)
+  "Display RESULT in ORIGIN-BUFFER, replacing START END when provided.
+If ORIGIN-BUFFER is read-only, update text in-place without marking the
+buffer modified so content is not treated as a writable file change."
+  (with-current-buffer origin-buffer
+    (let ((was-read-only buffer-read-only)
+          (was-modified (buffer-modified-p))
+          (inhibit-read-only t))
+      (save-excursion
+        (kimi-translate--insert-result result start end))
+      (when was-read-only
+        (set-buffer-modified-p was-modified)))))
+
 (defun kimi-translate--request (text start end lang)
   "Send TEXT to translation API for translation to LANG, replacing region START END."
   (let* ((url-request-method "POST")
@@ -203,10 +215,12 @@ STATUS is the status plist from `url-retrieve'."
      (lambda (status)
        (condition-case err
            (let ((result (kimi-translate--parse-response (current-buffer) status)))
+             (kimi-translate--show-result-in-origin-buffer
+              origin-buffer result start end)
              (with-current-buffer origin-buffer
-               (save-excursion
-                 (kimi-translate--insert-result result start end)))
-             (message "Translation complete."))
+               (if buffer-read-only
+                   (message "Translation complete in read-only buffer (not written).")
+                 (message "Translation complete."))))
          (error (message "Translation failed: %s" (error-message-string err))))
        (kill-buffer (current-buffer)))
      nil
