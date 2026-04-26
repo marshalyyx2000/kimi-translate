@@ -332,6 +332,23 @@ buffer modified so content is not treated as a writable file change."
     ;; Keep explicit paragraph breaks between chunks to avoid node header glue.
     (mapconcat #'identity (nreverse translated) "\n\n")))
 
+(defun kimi-translate--info-structural-line-p (line)
+  "Return non-nil when LINE is Info structure that must not be translated."
+  (or (string-match-p "\\`\\x1f?\\'" line)
+      (string-match-p "\\`File: " line)
+      (string-match-p "\\`\\* Menu:" line)
+      (string-match-p "\\`\\* [^:\n]+::" line)
+      (string-match-p "\\`\\*note\\b" line)
+      (string-match-p "\\`Tag [Tt]able:" line)
+      (string-match-p "\\`End [Tt]ag [Tt]able" line)
+      (string-match-p "\\`Indirect:" line)))
+
+(defun kimi-translate--translate-info-body-block (text lang)
+  "Translate TEXT block to LANG, preserving empty text as-is."
+  (if (string-match-p "\\`[[:space:]\n]*\\'" text)
+      text
+    (kimi-translate--translate-large-text-sync text lang)))
+
 (defun kimi-translate--protect-info-structure-lines (text)
   "Protect structural lines in Info TEXT and return (PROTECTED . MAPPING)."
   (let ((patterns '("^\x1f.*$"
@@ -372,11 +389,25 @@ buffer modified so content is not treated as a writable file change."
           (string-match-p "Tag Table:" section))
       section
     (if kimi-translate-info-preserve-structure
-        (let* ((protected (kimi-translate--protect-info-structure-lines section))
-               (body (car protected))
-               (mapping (cdr protected))
-               (translated (kimi-translate--translate-large-text-sync body lang)))
-          (kimi-translate--restore-info-structure-lines translated mapping))
+        (let* ((ends-with-newline (string-suffix-p "\n" section))
+               (lines (split-string section "\n" nil))
+               (output "")
+               (body-block ""))
+          (dolist (line lines)
+            (if (kimi-translate--info-structural-line-p line)
+                (progn
+                  (unless (string-empty-p body-block)
+                    (setq output (concat output
+                                         (kimi-translate--translate-info-body-block body-block lang)))
+                    (setq body-block ""))
+                  (setq output (concat output line "\n")))
+              (setq body-block (concat body-block line "\n"))))
+          (unless (string-empty-p body-block)
+            (setq output (concat output
+                                 (kimi-translate--translate-info-body-block body-block lang))))
+          (if ends-with-newline
+              output
+            (replace-regexp-in-string "\n\\'" "" output t t)))
       (kimi-translate--translate-large-text-sync section lang))))
 
 (defun kimi-translate--derive-info-output-file (source)
@@ -712,10 +743,18 @@ SOURCE supports .info and .info.gz. OUTPUT should be a .info file."
         (insert item)))
     ;; Ensure UTF-8 metadata and rebuild tag table after translation.
     (kimi-translate--ensure-info-utf8-cookie output)
+    (kimi-translate--repair-info-node-boundaries output)
     (kimi-translate--normalize-info-file-headers output)
     (kimi-translate--rewrite-manual-dir-entry output)
     (kimi-translate--strip-existing-tag-tables-in-file output)
     (kimi-translate--retagify-info-file output)
+    (let* ((final-content (with-temp-buffer
+                            (insert-file-contents output)
+                            (buffer-string)))
+           (final-split (kimi-translate--split-info-by-node-headers final-content))
+           (final-total (length (cdr final-split))))
+      (unless (= final-total total)
+        (error "Translated Info node count mismatch: expected %d, got %d" total final-total)))
     (when kimi-translate-info-ensure-dir-node
       (kimi-translate--ensure-info-dir-menu-entry output))
     (message "Translated Info written: %s" output)
