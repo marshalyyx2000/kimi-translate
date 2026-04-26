@@ -332,6 +332,30 @@ buffer modified so content is not treated as a writable file change."
     ;; Keep explicit paragraph breaks between chunks to avoid node header glue.
     (mapconcat #'identity (nreverse translated) "\n\n")))
 
+(defun kimi-translate--protect-inline-note-refs (text)
+  "Protect inline Info note references in TEXT.
+Returns (PROTECTED . MAPPING)."
+  (let ((mapping nil)
+        (counter 0)
+        (result text)
+        (note-re "\\*[Nn]ote[ \t\n]+[^:\n]+::"))
+    (while (string-match note-re result)
+      (let* ((match (match-string 0 result))
+             (token (format "__KIMI_NOTE_REF_%d__" counter)))
+        (setq counter (1+ counter))
+        (push (cons token match) mapping)
+        (setq result (replace-match token t t result))))
+    (cons result (nreverse mapping))))
+
+(defun kimi-translate--restore-inline-note-refs (text mapping)
+  "Restore protected inline Info note refs in TEXT from MAPPING."
+  (let ((result text))
+    (dolist (pair mapping)
+      (setq result
+            (replace-regexp-in-string
+             (regexp-quote (car pair)) (cdr pair) result t t)))
+    result))
+
 (defun kimi-translate--info-structural-line-p (line)
   "Return non-nil when LINE is Info structure that must not be translated."
   (or (string-match-p "\\`\\x1f?\\'" line)
@@ -347,7 +371,96 @@ buffer modified so content is not treated as a writable file change."
   "Translate TEXT block to LANG, preserving empty text as-is."
   (if (string-match-p "\\`[[:space:]\n]*\\'" text)
       text
-    (kimi-translate--translate-large-text-sync text lang)))
+    (let* ((protected (kimi-translate--protect-inline-note-refs text))
+           (body (car protected))
+           (mapping (cdr protected))
+           (translated (kimi-translate--translate-large-text-sync body lang)))
+      (kimi-translate--restore-inline-note-refs translated mapping))))
+
+(defun kimi-translate--extract-section-node-name (section)
+  "Extract node name from SECTION header, or nil if missing."
+  (when (string-match "File: [^,\n]+,[ \t]*Node:[ \t]*\\([^,\n]+\\)" section)
+    (match-string 1 section)))
+
+(defun kimi-translate--collect-note-targets (section)
+  "Collect note targets from SECTION in order.
+Only handles shorthand refs like *Note Foo:: ."
+  (let ((targets nil)
+        (pos 0)
+        (note-re "\\*[Nn]ote[ \t\n]+\\([^:\n]+\\)::"))
+    (while (and (< pos (length section))
+                (string-match note-re section pos))
+      (push (match-string 1 section) targets)
+      (setq pos (match-end 0)))
+    (nreverse targets)))
+
+(defun kimi-translate--replace-note-targets-by-order (section targets)
+  "Replace shorthand note targets in SECTION by TARGETS order."
+  (let ((index 0)
+        (pos 0)
+        (result "")
+  (note-re "\\(\\*[Nn]ote[ \t\n]+\\)\\([^:\n]+\\)\\(::\\)"))
+    (while (and (< index (length targets))
+                (string-match note-re section pos))
+      (setq result
+            (concat result
+                    (substring section pos (match-beginning 0))
+                    (match-string 1 section)
+                    (nth index targets)
+                    (match-string 3 section)))
+      (setq pos (match-end 0))
+      (setq index (1+ index)))
+    (concat result (substring section pos))))
+
+(defun kimi-translate--sync-note-refs-from-source (source-file translated-file)
+  "Sync shorthand *Note targets in TRANSLATED-FILE from SOURCE-FILE by node/order."
+  (let* ((source-content (with-temp-buffer
+                           (insert-file-contents source-file)
+                           (buffer-string)))
+         (source-split (kimi-translate--split-info-by-node-headers
+                        (kimi-translate--strip-info-tag-table source-content)))
+         (source-sections (cdr source-split))
+         (source-targets-map nil)
+         (translated-content (with-temp-buffer
+                               (insert-file-contents translated-file)
+                               (buffer-string)))
+         (translated-split (kimi-translate--split-info-by-node-headers translated-content))
+         (translated-prefix (car translated-split))
+         (translated-sections (cdr translated-split))
+         (updated-sections nil))
+    (dolist (sec source-sections)
+      (let ((node (kimi-translate--extract-section-node-name sec)))
+        (when node
+          (push (cons node (kimi-translate--collect-note-targets sec))
+                source-targets-map))))
+    (setq source-targets-map (nreverse source-targets-map))
+    (dolist (sec translated-sections)
+      (let* ((node (kimi-translate--extract-section-node-name sec))
+             (targets (and node (cdr (assoc node source-targets-map)))))
+        (if (and targets (> (length targets) 0))
+            (push (kimi-translate--replace-note-targets-by-order sec targets)
+                  updated-sections)
+          (push sec updated-sections))))
+    (with-temp-file translated-file
+      (set-buffer-file-coding-system 'utf-8-unix)
+      (insert translated-prefix)
+      (dolist (sec (nreverse updated-sections))
+        (insert sec)))))
+
+;;;###autoload
+(defun kimi-translate-info-fix-note-references (source translated)
+  "Fix broken shorthand *Note references in TRANSLATED using SOURCE as truth."
+  (interactive
+   (let* ((src (kimi-translate--read-info-source-file))
+          (dst (read-file-name "Translated Info file: " nil kimi-translate-info-output-file t)))
+     (list src dst)))
+  (unless (file-readable-p source)
+    (user-error "Source file is not readable: %s" source))
+  (unless (file-readable-p translated)
+    (user-error "Translated file is not readable: %s" translated))
+  (kimi-translate--sync-note-refs-from-source source translated)
+  (kimi-translate-info-fix-file-encoding translated)
+  (message "Info note references fixed from source: %s" translated))
 
 (defun kimi-translate--protect-info-structure-lines (text)
   "Protect structural lines in Info TEXT and return (PROTECTED . MAPPING)."
@@ -741,6 +854,7 @@ SOURCE supports .info and .info.gz. OUTPUT should be a .info file."
       (insert (or prefix ""))
       (dolist (item (nreverse result-sections))
         (insert item)))
+    (kimi-translate--sync-note-refs-from-source source output)
     ;; Ensure UTF-8 metadata and rebuild tag table after translation.
     (kimi-translate--ensure-info-utf8-cookie output)
     (kimi-translate--repair-info-node-boundaries output)
