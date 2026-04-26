@@ -21,6 +21,7 @@
 
 (require 'url)
 (require 'json)
+(require 'info)
 
 (defgroup kimi-translate nil
   "Translate text using Kimi API."
@@ -70,7 +71,42 @@ First %s is replaced by the target language, second %s by the text."
   :type 'integer
   :group 'kimi-translate)
 
+(defcustom kimi-translate-info-source-file nil
+  "Default source Info file path.
+Supports both .info and .info.gz files."
+  :type '(choice (const :tag "Unset" nil)
+                 (file :tag "Info source file"))
+  :group 'kimi-translate)
+
+(defcustom kimi-translate-info-output-file nil
+  "Default output path for translated Info file."
+  :type '(choice (const :tag "Auto derive from source" nil)
+                 (file :tag "Translated Info output file"))
+  :group 'kimi-translate)
+
+(defcustom kimi-translate-info-chunk-size 1600
+  "Max characters per Info translation request chunk."
+  :type 'integer
+  :group 'kimi-translate)
+
+(defcustom kimi-translate-info-preserve-structure t
+  "When non-nil, preserve Info syntax lines during translation."
+  :type 'boolean
+  :group 'kimi-translate)
+
+(defcustom kimi-translate-info-ensure-dir-node t
+  "When non-nil, ensure output Info directory has a minimal dir node file."
+  :type 'boolean
+  :group 'kimi-translate)
+
+(defcustom kimi-translate-info-dir-entry-description
+  "Chinese translated manual."
+  "Description used when auto-registering translated manuals in dir menu."
+  :type 'string
+  :group 'kimi-translate)
+
 (defvar kimi-translate--process-buffer-name " *kimi-translate*")
+(defvar kimi-translate--info-bg-process-name "kimi-translate-info-bg")
 
 (defun kimi-translate--get-api-key ()
   "Return the API key, raising an error if not set."
@@ -147,6 +183,16 @@ Return STR unchanged when no such pattern is detected or decoding fails."
 Handles escaped Unicode and octal byte escapes."
   (kimi-translate--decode-octal-byte-escapes
    (kimi-translate--decode-unicode-escapes content)))
+
+(defun kimi-translate--sanitize-translated-text (text)
+  "Remove control characters from TEXT that can break Info parsing.
+Preserve newline, carriage-return, and tab."
+  (replace-regexp-in-string
+   "[\x00-\x08\x0B\x0C\x0E-\x1E\x7F]"
+   ""
+   text
+   t
+   t))
 
 (defun kimi-translate--parse-response (buffer status)
   "Parse JSON response in BUFFER and return translated text.
@@ -226,6 +272,507 @@ buffer modified so content is not treated as a writable file change."
      nil
      t
      t)))
+
+(defun kimi-translate--request-sync (text lang)
+  "Send TEXT to translation API synchronously and return translated text in LANG."
+  (let* ((url-request-method "POST")
+         (url-request-extra-headers
+          `(("Content-Type" . "application/json")
+            ("Authorization" . ,(concat "Bearer " (kimi-translate--get-api-key)))))
+         (url-request-data (kimi-translate--build-request-body text lang))
+         (response-buffer
+          (url-retrieve-synchronously
+           kimi-translate-api-endpoint t t kimi-translate-timeout)))
+    (unless response-buffer
+      (error "Translation API returned no response. Check network/API endpoint"))
+    (unwind-protect
+        (kimi-translate--parse-response response-buffer nil)
+      (when (buffer-live-p response-buffer)
+        (kill-buffer response-buffer)))))
+
+(defun kimi-translate--split-large-text (text limit)
+  "Split TEXT into chunks where each chunk is at most LIMIT chars."
+  (let ((paras (split-string text "\n\n"))
+        (chunks nil)
+        (current ""))
+    (dolist (para paras)
+      (let ((candidate (if (string-empty-p current)
+                           para
+                         (concat current "\n\n" para))))
+        (if (<= (length candidate) limit)
+            (setq current candidate)
+          (unless (string-empty-p current)
+            (push current chunks)
+            (setq current ""))
+          (if (<= (length para) limit)
+              (setq current para)
+            (let ((start 0)
+                  (len (length para)))
+              (while (< start len)
+                (let ((end (min len (+ start limit))))
+                  (push (substring para start end) chunks)
+                  (setq start end))))))))
+    (unless (string-empty-p current)
+      (push current chunks))
+    (nreverse chunks)))
+
+(defun kimi-translate--translate-large-text-sync (text lang)
+  "Translate TEXT in LANG with chunking for large input."
+  (let* ((limit (max 200 kimi-translate-info-chunk-size))
+         (chunks (kimi-translate--split-large-text text limit))
+         (index 0)
+         (count (length chunks))
+         (translated nil))
+    (dolist (chunk chunks)
+      (setq index (1+ index))
+      (message "Translating chunk %d/%d..." index count)
+      (push (kimi-translate--sanitize-translated-text
+             (kimi-translate--request-sync chunk lang))
+            translated))
+    ;; Keep explicit paragraph breaks between chunks to avoid node header glue.
+    (mapconcat #'identity (nreverse translated) "\n\n")))
+
+(defun kimi-translate--protect-info-structure-lines (text)
+  "Protect structural lines in Info TEXT and return (PROTECTED . MAPPING)."
+  (let ((patterns '("^\x1f.*$"
+                    "^File:.*$"
+                    "^\* Menu:.*$"
+                    "^\* +[^:\n]+::.*$"
+                    "^\*note\b.*$"
+                    "^Tag Table:.*$"
+                    "^End Tag Table.*$"
+                    "^Indirect:.*$"
+                    "^\^_.*$"))
+        (counter 0)
+        (mapping nil))
+    (with-temp-buffer
+      (insert text)
+      (dolist (pat patterns)
+        (goto-char (point-min))
+        (while (re-search-forward pat nil t)
+          (let* ((original (match-string 0))
+                 (token (format "__KIMI_INFO_KEEP_%d__" counter)))
+            (setq counter (1+ counter))
+            (push (cons token original) mapping)
+            (replace-match token t t))))
+      (cons (buffer-string) (nreverse mapping)))))
+
+(defun kimi-translate--restore-info-structure-lines (text mapping)
+  "Restore protected structure placeholders in TEXT from MAPPING."
+  (let ((restored text))
+    (dolist (pair mapping)
+      (setq restored
+            (replace-regexp-in-string
+             (regexp-quote (car pair)) (cdr pair) restored t t)))
+    restored))
+
+(defun kimi-translate--translate-info-section (section lang)
+  "Translate one Info SECTION into LANG while preserving syntax."
+  (if (or (string-match-p "\\`[[:space:]]*\\'" section)
+          (string-match-p "Tag Table:" section))
+      section
+    (if kimi-translate-info-preserve-structure
+        (let* ((protected (kimi-translate--protect-info-structure-lines section))
+               (body (car protected))
+               (mapping (cdr protected))
+               (translated (kimi-translate--translate-large-text-sync body lang)))
+          (kimi-translate--restore-info-structure-lines translated mapping))
+      (kimi-translate--translate-large-text-sync section lang))))
+
+(defun kimi-translate--derive-info-output-file (source)
+  "Derive translated Info output path from SOURCE."
+  (let* ((base (if (string-suffix-p ".gz" source)
+                   (substring source 0 -3)
+                 source))
+         (dir (file-name-directory base))
+         (name (file-name-nondirectory base))
+         (root (file-name-sans-extension name)))
+    (expand-file-name (concat root ".zh_CN.info") dir)))
+
+(defun kimi-translate--read-info-source-file ()
+  "Read source Info file path from customization or prompt."
+  (read-file-name
+   "Source Info file (.info/.info.gz): "
+   nil kimi-translate-info-source-file t nil
+   (lambda (f)
+     (or (string-suffix-p ".info" f)
+         (string-suffix-p ".info.gz" f)))))
+
+(defun kimi-translate--read-info-output-file (source)
+  "Read target output file path for SOURCE."
+  (let ((default-output
+         (or kimi-translate-info-output-file
+             (kimi-translate--derive-info-output-file source))))
+    (read-file-name "Output translated Info file: "
+                    (file-name-directory default-output)
+                    default-output nil)))
+
+(defun kimi-translate--this-library-file ()
+  "Return absolute path of this library file."
+  (or load-file-name
+      (buffer-file-name)
+      (locate-library "kimi-translate")
+      (error "Cannot locate kimi-translate library file")))
+
+(defun kimi-translate--make-bg-eval-form (library source output lang)
+  "Build --eval form for background translation process.
+LIBRARY is the file path to load, SOURCE/OUTPUT/LANG are translation args."
+  (format
+   (concat
+    "(progn "
+    "(load %S nil t) "
+    "(setq kimi-translate-api-key %S "
+    "      kimi-translate-api-endpoint %S "
+    "      kimi-translate-model %S "
+    "      kimi-translate-timeout %S "
+    "      kimi-translate-info-chunk-size %S "
+    "      kimi-translate-info-preserve-structure %S "
+    "      kimi-translate-info-ensure-dir-node %S "
+    "      kimi-translate-info-dir-entry-description %S) "
+    "(kimi-translate-info-file %S %S %S))")
+   library
+   kimi-translate-api-key
+   kimi-translate-api-endpoint
+   kimi-translate-model
+   kimi-translate-timeout
+   kimi-translate-info-chunk-size
+   kimi-translate-info-preserve-structure
+   kimi-translate-info-ensure-dir-node
+   kimi-translate-info-dir-entry-description
+   source output lang))
+
+(defun kimi-translate--info-bg-sentinel (process event)
+  "Report PROCESS completion with EVENT to user."
+  (when (memq (process-status process) '(exit signal))
+    (let ((name (process-name process))
+          (buf (process-buffer process)))
+      (if (= (process-exit-status process) 0)
+          (message "[%s] Info translation finished successfully." name)
+        (message "[%s] Info translation failed: %s (see %s)"
+                 name (string-trim event) (buffer-name buf))))))
+
+(defun kimi-translate--strip-info-tag-table (content)
+  "Strip existing Tag Table section from CONTENT.
+A fresh tag table will be rebuilt later with `Info-tagify'."
+  (replace-regexp-in-string
+   "\nTag Table:[\n[:nonascii:][:ascii:]]*\'"
+   "\n"
+   content
+   t
+   nil))
+
+(defun kimi-translate--split-info-by-node-headers (content)
+  "Split CONTENT into (PREFIX . NODE-SECTIONS) by Info node headers.
+Each node section starts with a line like \"File: ...,  Node: ...\"."
+  (let* ((normalized
+          ;; Some generators may omit the newline after ^_.
+          (replace-regexp-in-string "\x1fFile:" "\x1f\nFile:" content t t))
+         (parts (split-string normalized "\x1f\nFile:"))
+         (prefix (car parts))
+         (raw-sections (cdr parts))
+         (sections nil))
+    (dolist (item raw-sections)
+      (push (concat "\x1f\nFile:" item) sections))
+    (cons prefix (nreverse sections))))
+
+(defun kimi-translate--ensure-info-utf8-cookie (file)
+  "Ensure FILE has a UTF-8 coding cookie as the first line."
+  (let ((buf (find-file-noselect file)))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((inhibit-read-only t))
+            (goto-char (point-min))
+            (unless (looking-at-p "-\\*- coding: utf-8 -\\*-")
+              (insert "-*- coding: utf-8 -*-\n"))
+            (goto-char (point-min))
+            (while (re-search-forward "[\x00-\x08\x0B\x0C\x0E-\x1E\x7F]" nil t)
+              (replace-match "" t t))
+            (save-buffer)))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(defun kimi-translate--retagify-info-file (file)
+  "Rebuild Info tag table for FILE and save it."
+  (let ((buf (find-file-noselect file)))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((inhibit-read-only t))
+            (Info-tagify)
+            (save-buffer)))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(defun kimi-translate--strip-existing-tag-tables-in-file (file)
+  "Remove existing tag table blocks and trailing local vars from FILE."
+  (let ((buf (find-file-noselect file)))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((inhibit-read-only t))
+            (goto-char (point-min))
+            (when (re-search-forward "^Tag [Tt]able:" nil t)
+              (beginning-of-line)
+              (delete-region (point) (point-max)))
+            (goto-char (point-min))
+            (when (re-search-forward "^\\(Local Variables:\\|局部变量：\\)" nil t)
+              (beginning-of-line)
+              (delete-region (point) (point-max)))
+            (save-buffer)))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(defun kimi-translate--normalize-info-file-headers (info-file)
+  "Normalize File header names in INFO-FILE to match output manual name."
+  (let* ((manual (kimi-translate--info-manual-name-from-file info-file))
+         (buf (find-file-noselect info-file)))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((inhibit-read-only t))
+            (goto-char (point-min))
+            (while (re-search-forward "\\(\x1f\\n?\\)?File: [^,\n]+,[ \t]*Node:" nil t)
+              (replace-match
+               (concat (or (match-string 1) "")
+                       "File: " manual ",  Node:")
+               t t))
+            (save-buffer)))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(defun kimi-translate--repair-info-node-boundaries (info-file)
+  "Repair missing newlines and separators before node headers in INFO-FILE."
+  (let ((buf (find-file-noselect info-file))
+        (manual (kimi-translate--info-manual-name-from-file info-file)))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((inhibit-read-only t))
+            ;; If a node header got glued to previous text, force a line break.
+            (goto-char (point-min))
+            (while (re-search-forward
+                  "\\([^\n]\\)\\(File: [^,\n]+,[ \t]*\\(?:Node:\\|Next:\\)\\)"
+                    nil t)
+              (replace-match "\\1\n\\2" t))
+            ;; Recover malformed headers like: File: Top,  Next: ...
+            (goto-char (point-min))
+            (while (re-search-forward "^File: \\([^,\n]+\\),[ \t]*Next:" nil t)
+              (let ((node (match-string 1)))
+                (replace-match
+                 (format "File: %s,  Node: %s,  Next:" manual node)
+                 t t)))
+            ;; Canonicalize separator runs before node headers.
+            (goto-char (point-min))
+            (while (search-forward "\x1f\n\x1f\nFile:" nil t)
+              (replace-match "\x1f\nFile:" t t))
+            ;; Ensure each node header line is preceded by exactly one ^_ separator.
+            (goto-char (point-min))
+            (while (re-search-forward "^File: [^,\n]+,[ \t]*Node:" nil t)
+              (let ((bol (line-beginning-position)))
+                (unless (and (> bol (+ (point-min) 1))
+                             (= (char-before bol) ?\n)
+                             (= (char-before (1- bol)) ?\x1f))
+                  (goto-char bol)
+                  (insert "\x1f\n"))
+                (forward-line 1)))
+            (save-buffer)))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(defun kimi-translate--ensure-info-dir-node-file (directory)
+  "Ensure DIRECTORY has a valid Info dir node file."
+  (let ((dir-file (expand-file-name "dir" directory)))
+    (unless (file-exists-p dir-file)
+      (with-temp-file dir-file
+        (set-buffer-file-coding-system 'utf-8-unix)
+        (insert "-*- coding: utf-8 -*-\n")
+        (insert "\x1f\n")
+        (insert "File: dir,  Node: Top\tThis is the top of the INFO tree\n\n")
+        (insert "This is the Info directory node.\n\n")
+        (insert "* Menu:\n\n")))
+    dir-file))
+
+(defun kimi-translate--info-manual-name-from-file (file)
+  "Return Info manual name from FILE path, without extension."
+  (file-name-sans-extension (file-name-nondirectory file)))
+
+(defun kimi-translate--ensure-info-dir-menu-entry (info-file)
+  "Ensure INFO-FILE appears in sibling dir menu."
+  (let* ((directory (file-name-directory (expand-file-name info-file)))
+         (dir-file (kimi-translate--ensure-info-dir-node-file directory))
+         (manual (kimi-translate--info-manual-name-from-file info-file))
+         (entry (format "* %s: (%s).  %s"
+                        manual manual kimi-translate-info-dir-entry-description))
+         (needle (format ": (%s)." manual)))
+    (let ((buf (find-file-noselect dir-file)))
+      (unwind-protect
+          (with-current-buffer buf
+            (let ((inhibit-read-only t))
+              (goto-char (point-min))
+              ;; Remove all previous entries for the same manual, then insert one.
+              (while (not (eobp))
+                (let ((line (buffer-substring-no-properties
+                             (line-beginning-position)
+                             (line-end-position))))
+                  (if (string-match-p (regexp-quote needle) line)
+                      (delete-region (line-beginning-position)
+                                     (min (point-max) (1+ (line-end-position))))
+                    (forward-line 1))))
+              (goto-char (point-min))
+              (if (re-search-forward "^\\* Menu:" nil t)
+                  (progn
+                    (forward-line 1)
+                    (insert entry "\n"))
+                (goto-char (point-max))
+                (unless (bolp) (insert "\n"))
+                (insert "* Menu:\n" entry "\n"))
+              (save-buffer)))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))))))
+
+(defun kimi-translate--rewrite-manual-dir-entry (info-file)
+  "Rewrite START-INFO-DIR-ENTRY in INFO-FILE to point to translated manual."
+  (let* ((manual (kimi-translate--info-manual-name-from-file info-file))
+         (buf (find-file-noselect info-file)))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((inhibit-read-only t))
+            (goto-char (point-min))
+            (when (search-forward "START-INFO-DIR-ENTRY" nil t)
+              (forward-line 1)
+              (let ((block-start (point)))
+                (when (search-forward "END-INFO-DIR-ENTRY" nil t)
+                  (beginning-of-line)
+                  (let* ((block-end (point))
+                         (block (buffer-substring-no-properties block-start block-end))
+                         (updated
+                          (replace-regexp-in-string
+                           "(\\([^)]*\\))\\."
+                           (format "(%s)." manual)
+                           block t nil)))
+                    (delete-region block-start block-end)
+                    (goto-char block-start)
+                    (insert updated)
+                    (save-buffer)))))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;;###autoload
+(defun kimi-translate-info-fix-file-encoding (file)
+  "Fix display encoding for an existing translated Info FILE.
+Adds UTF-8 coding cookie and rebuilds tag table."
+  (interactive
+   (list (read-file-name "Translated Info file: "
+                         nil kimi-translate-info-output-file t)))
+  (unless (file-readable-p file)
+    (user-error "Info file is not readable: %s" file))
+  (kimi-translate--ensure-info-utf8-cookie file)
+  (kimi-translate--repair-info-node-boundaries file)
+  (kimi-translate--normalize-info-file-headers file)
+  (kimi-translate--rewrite-manual-dir-entry file)
+  (kimi-translate--strip-existing-tag-tables-in-file file)
+  (kimi-translate--retagify-info-file file)
+  (when kimi-translate-info-ensure-dir-node
+    (kimi-translate--ensure-info-dir-menu-entry file))
+  (message "Info encoding metadata fixed: %s" file))
+
+;;;###autoload
+(defun kimi-translate-info-file (source output lang)
+  "Batch translate SOURCE Info file into OUTPUT for LANG.
+SOURCE supports .info and .info.gz. OUTPUT should be a .info file."
+  (interactive
+   (let* ((src (kimi-translate--read-info-source-file))
+          (out (kimi-translate--read-info-output-file src))
+          (language (kimi-translate--read-lang)))
+     (list src out language)))
+  (unless (file-readable-p source)
+    (user-error "Source file is not readable: %s" source))
+  (message "Loading Info file: %s" source)
+  (let ((output-dir (file-name-directory (expand-file-name output))))
+    (when (and output-dir (not (file-directory-p output-dir)))
+      (make-directory output-dir t)))
+  (let* ((content (with-temp-buffer
+                    (insert-file-contents source)
+                    (buffer-string)))
+         (content-no-tag (kimi-translate--strip-info-tag-table content))
+         (split (kimi-translate--split-info-by-node-headers content-no-tag))
+         (prefix (car split))
+         (sections (cdr split))
+         (total (length sections))
+         (index 0)
+         (result-sections nil))
+    (when (zerop total)
+      (error "No Info nodes detected in source. Translation was skipped to avoid writing an unchanged file"))
+    (dolist (section sections)
+      (setq index (1+ index))
+      (message "Translating node %d/%d..." index total)
+      (push (kimi-translate--translate-info-section section lang)
+            result-sections))
+    (with-temp-file output
+      (set-buffer-file-coding-system 'utf-8-unix)
+      (insert "-*- coding: utf-8 -*-\n")
+      (insert (or prefix ""))
+      (dolist (item (nreverse result-sections))
+        (insert item)))
+    ;; Ensure UTF-8 metadata and rebuild tag table after translation.
+    (kimi-translate--ensure-info-utf8-cookie output)
+    (kimi-translate--normalize-info-file-headers output)
+    (kimi-translate--rewrite-manual-dir-entry output)
+    (kimi-translate--strip-existing-tag-tables-in-file output)
+    (kimi-translate--retagify-info-file output)
+    (when kimi-translate-info-ensure-dir-node
+      (kimi-translate--ensure-info-dir-menu-entry output))
+    (message "Translated Info written: %s" output)
+    output))
+
+;;;###autoload
+(defun kimi-translate-info-build-and-open (&optional source output lang)
+  "Translate Info from SOURCE to OUTPUT in LANG, then open with Info."
+  (interactive)
+  (let* ((src (or source (kimi-translate--read-info-source-file)))
+         (out (or output (kimi-translate--read-info-output-file src)))
+         (language (or lang (kimi-translate--read-lang)))
+         (translated (kimi-translate-info-file src out language)))
+    (info translated)))
+
+;;;###autoload
+(defun kimi-translate-info-file-background (&optional source output lang)
+  "Translate SOURCE Info file into OUTPUT for LANG in background.
+This command starts another batch Emacs process and returns immediately."
+  (interactive
+   (let* ((src (kimi-translate--read-info-source-file))
+          (out (kimi-translate--read-info-output-file src))
+          (language (kimi-translate--read-lang)))
+     (list src out language)))
+  (let* ((src (or source (kimi-translate--read-info-source-file)))
+         (out (or output (kimi-translate--read-info-output-file src)))
+         (language (or lang kimi-translate-target-lang))
+         (output-dir (file-name-directory (expand-file-name out)))
+         (library (kimi-translate--this-library-file))
+         (process-name (format "%s-%d"
+                               kimi-translate--info-bg-process-name
+                               (truncate (float-time))))
+         (process-buffer (get-buffer-create
+                          (format "*%s*" process-name)))
+         (eval-form (kimi-translate--make-bg-eval-form
+                     library src out language)))
+    (unless (file-readable-p src)
+      (user-error "Source file is not readable: %s" src))
+    (unless (string-empty-p kimi-translate-api-key)
+      (message "Using configured API key for background translation."))
+    (when (and output-dir (not (file-directory-p output-dir)))
+      (make-directory output-dir t))
+    (with-current-buffer process-buffer
+      (erase-buffer)
+      (insert (format "Starting background Info translation...\nSource: %s\nOutput: %s\nLanguage: %s\n\n"
+                      src out language)))
+    (make-process
+     :name process-name
+     :buffer process-buffer
+     :command (list
+               (expand-file-name invocation-name invocation-directory)
+               "-Q" "--batch" "--eval" eval-form)
+     :noquery t
+     :sentinel #'kimi-translate--info-bg-sentinel)
+    (message "Background translation started: %s (logs in %s)"
+             process-name
+             (buffer-name process-buffer))))
 
 (defun kimi-translate--read-lang ()
   "Prompt for target language, defaulting to `kimi-translate-target-lang'."
